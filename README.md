@@ -31,3 +31,17 @@ Secret values (OAuth credentials, token encryption key, database credentials)
 are not documented here; their environment variable names are not yet confirmed
 (Q04) and must not be invented. Secret values are never logged or returned by
 `Config.String()`.
+
+## Logging
+
+Logging uses Go's standard `log/slog` (see `internal/logging/logging.go`),
+following the conventions of the existing JiffyCRM backend services:
+
+- Output is JSON written to `os.Stdout`.
+- Level filtering is driven by `LOG_LEVEL` via `config.Load()`.
+- Supported levels: `debug`, `info`, `warn`, `error` (default: `info`).
+- `slog.SetDefault` is not called by the logging package itself; caller
+  wiring (E05) owns that.
+
+Structured key-value logging is used rather than formatted plain-text messages.
+Secret values are never logged.
