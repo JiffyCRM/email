@@ -1,8 +1,19 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"net"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/JiffyCRM/email/internal/config"
+	"github.com/JiffyCRM/email/internal/logging"
+	"github.com/JiffyCRM/email/internal/server"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func main() {
@@ -11,5 +22,70 @@ func main() {
 		return
 	}
 
-	fmt.Println("email service: not yet implemented")
+	if err := run(); err != nil {
+		slog.Error("email server failed", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	logger := logging.New(cfg.LogLevel)
+	slog.SetDefault(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// GRPC_PORT is required for the server to listen. E03 intentionally leaves
+	// it unset by default (Q01 pending); fail clearly here if not provided.
+	if cfg.GRPCPort == 0 {
+		return fmt.Errorf("GRPC_PORT is required")
+	}
+
+	grpcServer, healthServer := server.NewGRPCServer(logger)
+
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.GRPCPort))
+	if err != nil {
+		return fmt.Errorf("listen on gRPC port %d: %w", cfg.GRPCPort, err)
+	}
+
+	// The server is now listening and able to accept connections.
+	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- grpcServer.Serve(listener)
+	}()
+
+	logger.Info("email gRPC server started",
+		"port", cfg.GRPCPort,
+	)
+
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			return fmt.Errorf("serve gRPC: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		logger.Info("shutting down email server")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		grpcServer.Stop()
+	}
+
+	return nil
 }
