@@ -11,12 +11,13 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
+
+	"github.com/JiffyCRM/email/internal/auth"
 )
 
 // NewGRPCServer creates a gRPC server with the standard JiffyCRM interceptors
-// (recovery and logging) and registers the gRPC health service. No Email
-// business RPCs are registered here; those are added in E54. No authentication
-// interceptor is wired yet; that is added in E08.
+// (recovery, logging, and authentication) and registers the gRPC health
+// service. No Email business RPCs are registered here; those are added in E54.
 //
 // The health status is NOT_SERVING until the caller sets it (typically after
 // the server starts listening successfully).
@@ -28,6 +29,7 @@ func NewGRPCServer(logger *slog.Logger) (*grpc.Server, *health.Server) {
 		grpc.ChainUnaryInterceptor(
 			recoveryInterceptor(logger),
 			loggingInterceptor(logger),
+			auth.UnaryServerInterceptor(),
 		),
 	)
 
