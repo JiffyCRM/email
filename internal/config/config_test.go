@@ -1,0 +1,123 @@
+package config
+
+import (
+	"log/slog"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// resetEnv clears all Email config env vars so each test starts from a clean
+// slate. DATABASE_URL must be set explicitly by tests that need it.
+func resetEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"DATABASE_URL", "GRPC_PORT", "LOG_LEVEL"} {
+		t.Setenv(key, "")
+	}
+}
+
+func TestLoadValidConfig(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+	t.Setenv("LOG_LEVEL", "debug")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://email:email@localhost:5432/email?sslmode=disable", cfg.DatabaseURL)
+	assert.Equal(t, 50056, cfg.GRPCPort)
+	assert.Equal(t, slog.LevelDebug, cfg.LogLevel)
+}
+
+func TestLoadValidConfigDefaults(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://email:email@localhost:5432/email?sslmode=disable", cfg.DatabaseURL)
+	// No default port is hardcoded (Q01 pending): GRPCPort is 0 when unset.
+	assert.Equal(t, 0, cfg.GRPCPort)
+	assert.Equal(t, slog.LevelInfo, cfg.LogLevel)
+}
+
+func TestLoadMissingDatabaseURL(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("GRPC_PORT", "50056")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "DATABASE_URL is required"))
+}
+
+func TestLoadInvalidGRPCPortNonNumeric(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "not-a-port")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "GRPC_PORT must be a valid TCP port"))
+}
+
+func TestLoadInvalidGRPCPortOutOfRange(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "99999")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "GRPC_PORT must be a valid TCP port"))
+}
+
+func TestLoadInvalidLogLevel(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("LOG_LEVEL", "bogus")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "LOG_LEVEL must be one of debug, info, warn, error"))
+}
+
+func TestLoadLogLevelVariants(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+
+	cases := []struct {
+		env  string
+		want slog.Level
+	}{
+		{"", slog.LevelInfo},
+		{"info", slog.LevelInfo},
+		{"DEBUG", slog.LevelDebug},
+		{"warn", slog.LevelWarn},
+		{"WARNING", slog.LevelWarn},
+		{"error", slog.LevelError},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.env, func(t *testing.T) {
+			t.Setenv("LOG_LEVEL", tc.env)
+			cfg, err := Load()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.LogLevel)
+		})
+	}
+}
+
+func TestStringRedactsSecrets(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:secret@host:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	s := cfg.String()
+	assert.NotContains(t, s, "postgres://email:secret@host:5432/email")
+	assert.Contains(t, s, "DatabaseURL:<redacted>")
+	assert.Contains(t, s, "GRPCPort:50056")
+}
