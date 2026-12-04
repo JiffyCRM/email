@@ -18,14 +18,18 @@ import (
 // Email gRPC port is pending confirmation (Q01). If GRPC_PORT is unset,
 // GRPCPort is left at 0 and the caller must supply it before starting the
 // server (see E05).
+// MEMBERSHIP_ADDR is optional and defaults to localhost:50052, matching the
+// existing service convention (record, entity, user all default to
+// localhost:50052 for the membership gRPC endpoint).
 //
 // No OAuth, encryption, or database-name fields are included here: those
 // secret/database values are not yet confirmed and must not be invented
 // (Q03/Q04).
 type Config struct {
-	DatabaseURL string
-	GRPCPort    int
-	LogLevel    slog.Level
+	DatabaseURL    string
+	GRPCPort       int
+	MembershipAddr string
+	LogLevel       slog.Level
 }
 
 // Load reads configuration from environment variables and returns a populated
@@ -45,15 +49,21 @@ func Load() (Config, error) {
 		grpcPort = parsed
 	}
 
+	membershipAddr := strings.TrimSpace(os.Getenv("MEMBERSHIP_ADDR"))
+	if membershipAddr == "" {
+		membershipAddr = "localhost:50052"
+	}
+
 	level, err := parseLogLevel(os.Getenv("LOG_LEVEL"))
 	if err != nil {
 		return Config{}, err
 	}
 
 	return Config{
-		DatabaseURL: databaseURL,
-		GRPCPort:    grpcPort,
-		LogLevel:    level,
+		DatabaseURL:    databaseURL,
+		GRPCPort:       grpcPort,
+		MembershipAddr: membershipAddr,
+		LogLevel:       level,
 	}, nil
 }
 
@@ -61,8 +71,9 @@ func Load() (Config, error) {
 // logging. Secret values are never exposed.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{DatabaseURL:<redacted>, GRPCPort:%d, LogLevel:%s}",
+		"Config{DatabaseURL:<redacted>, GRPCPort:%d, MembershipAddr:%s, LogLevel:%s}",
 		c.GRPCPort,
+		c.MembershipAddr,
 		c.LogLevel,
 	)
 }

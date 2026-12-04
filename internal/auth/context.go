@@ -26,6 +26,12 @@ func UserIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 	return userID, true
 }
 
+// NewContextWithUserID returns a context with the given user ID embedded.
+// Used by tests and callers that need to construct an authenticated context.
+func NewContextWithUserID(ctx context.Context, userID uuid.UUID) context.Context {
+	return context.WithValue(ctx, userIDKey{}, userID)
+}
+
 // UnaryServerInterceptor extracts and validates the x-user-id metadata key.
 // The standard gRPC health service is exempt so readiness probes work without
 // an end-user identity.
