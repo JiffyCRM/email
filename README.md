@@ -42,9 +42,6 @@ implemented (E54 pending).
 `LOG_LEVEL` environment variable. Secret values are never logged.
 
 ## Logging
-...
-
-## Logging
 
 Logging uses Go's standard `log/slog` (see `internal/logging/logging.go`),
 following the conventions of the existing JiffyCRM backend services:
