@@ -42,10 +42,27 @@ func currentUserID(ctx context.Context) (uuid.UUID, error) {
 	return userID, nil
 }
 
-// authorize checks whether the given user holds the required permission code
-// within the organization. It fails closed: any Membership RPC error or a
-// denied result returns an error, never allowing access by default.
+// validateOrganizationID ensures the organization ID is a valid, non-zero UUID.
+// It is called before any authorization or data access to guarantee that
+// every operation is explicitly scoped to a real organization. There is no
+// implicit default organization and no global fallback.
+func validateOrganizationID(orgID uuid.UUID) error {
+	if orgID == uuid.Nil {
+		return status.Error(codes.InvalidArgument, "organization_id is required")
+	}
+	return nil
+}
+
+// authorize validates the organization ID, then checks whether the given user
+// holds the required permission code within the organization. It fails closed:
+// any Membership RPC error or a denied result returns an error, never allowing
+// access by default. Organization membership and active status are validated
+// by Membership's own authorize (via CheckPermission), so authentication alone
+// never proves organization membership.
 func (s *Service) authorize(ctx context.Context, organizationID, userID uuid.UUID, code string) error {
+	if err := validateOrganizationID(organizationID); err != nil {
+		return err
+	}
 	allowed, err := s.permClient.CheckPermission(ctx, organizationID, userID, code)
 	if err != nil {
 		return status.Error(codes.Internal, "permission check failed")

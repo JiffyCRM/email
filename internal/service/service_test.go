@@ -47,6 +47,32 @@ func TestAuthorizeAllowed(t *testing.T) {
 	require.Equal(t, permission.EmailMessageRead, fake.lastCode)
 }
 
+func TestAuthorizeZeroOrganizationID(t *testing.T) {
+	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
+	userID := uuid.New()
+
+	fake := &fakePermissionChecker{allowed: true}
+	svc := New(fake, slogTestLogger())
+
+	err := svc.authorize(ctx, uuid.Nil, userID, permission.EmailMessageRead)
+	require.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Contains(t, err.Error(), "organization_id")
+}
+
+func TestValidateOrganizationIDZero(t *testing.T) {
+	err := validateOrganizationID(uuid.Nil)
+	require.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Contains(t, err.Error(), "organization_id")
+}
+
+func TestValidateOrganizationIDValid(t *testing.T) {
+	orgID := uuid.New()
+	err := validateOrganizationID(orgID)
+	require.NoError(t, err)
+}
+
 func TestAuthorizeDenied(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
