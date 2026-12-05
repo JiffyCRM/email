@@ -118,6 +118,31 @@ func TestStringRedactsSecrets(t *testing.T) {
 
 	s := cfg.String()
 	assert.NotContains(t, s, "postgres://email:secret@host:5432/email")
+	assert.NotContains(t, s, "secret")
 	assert.Contains(t, s, "DatabaseURL:<redacted>")
 	assert.Contains(t, s, "GRPCPort:50056")
+}
+
+func TestStringRedactsDatabaseURLWithPassword(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:super-secret-password@db.example.com:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	s := cfg.String()
+	assert.NotContains(t, s, "super-secret-password")
+	assert.NotContains(t, s, "db.example.com")
+	assert.Contains(t, s, "DatabaseURL:<redacted>")
+}
+
+func TestStringRedactsEmptyDatabaseURL(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("GRPC_PORT", "50056")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "DATABASE_URL is required"))
 }

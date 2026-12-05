@@ -40,12 +40,13 @@ func NewGRPCServer(logger *slog.Logger) (*grpc.Server, *health.Server) {
 }
 
 // recoveryInterceptor recovers from panics in gRPC handlers and returns an
-// Internal error instead of crashing the server.
+// Internal error instead of crashing the server. Raw panic values are never
+// logged to avoid exposing sensitive data.
 func recoveryInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logger.Error("panic in gRPC handler", "method", info.FullMethod, "panic", recovered)
+				logger.Error("panic in gRPC handler", "method", info.FullMethod)
 				err = status.Error(codes.Internal, "internal error")
 			}
 		}()
