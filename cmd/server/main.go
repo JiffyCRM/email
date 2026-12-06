@@ -12,6 +12,7 @@ import (
 
 	"github.com/JiffyCRM/email/internal/config"
 	"github.com/JiffyCRM/email/internal/logging"
+	"github.com/JiffyCRM/email/internal/provider"
 	"github.com/JiffyCRM/email/internal/server"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -44,6 +45,13 @@ func run() error {
 	// it unset by default (Q01 pending); fail clearly here if not provided.
 	if cfg.GRPCPort == 0 {
 		return fmt.Errorf("GRPC_PORT is required")
+	}
+
+	// Register Gmail OAuth provider (E25). RPC registration is handled by E54.
+	registry := provider.NewRegistry()
+	gmailProvider := provider.NewGmailProvider(cfg.GmailOAuthClientID, cfg.GmailOAuthClientSecret, nil)
+	if err := registry.Register("gmail", gmailProvider); err != nil {
+		return fmt.Errorf("register gmail provider: %w", err)
 	}
 
 	grpcServer, healthServer := server.NewGRPCServer(logger)

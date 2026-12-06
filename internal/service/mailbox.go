@@ -32,6 +32,7 @@ type Mailbox struct {
 type MailboxStore interface {
 	ListMailboxes(ctx context.Context, organizationID uuid.UUID) ([]Mailbox, error)
 	RegisterMailbox(ctx context.Context, organizationID uuid.UUID, provider, providerAccountID string, emailAddressHash []byte) (*Mailbox, error)
+	RegisterMailboxTx(ctx context.Context, tx pgx.Tx, organizationID uuid.UUID, provider, providerAccountID string, emailAddressHash []byte) (*Mailbox, error)
 	DisconnectMailbox(ctx context.Context, organizationID, mailboxID uuid.UUID) error
 }
 

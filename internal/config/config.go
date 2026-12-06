@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -23,12 +24,28 @@ import (
 // EMAIL_TOKEN_ENCRYPTION_KEY is required: it must be a standard Base64-encoded
 // value that decodes to exactly 32 bytes (AES-256 key). It is injected at
 // runtime via Infisical secrets-manager; it is never logged or exposed.
+// GMAIL_OAUTH_CLIENT_ID is required: the Gmail OAuth client ID used by the
+// Gmail OAuthProvider for AuthURL and ExchangeCode.
+// GMAIL_OAUTH_CLIENT_SECRET is required: the Gmail OAuth client secret used
+// by the Gmail OAuthProvider for ExchangeCode and RefreshToken. It is secret
+// and never logged.
+// GMAIL_OAUTH_REDIRECT_URI is required: the authoritative Gmail OAuth callback
+// URI. It must be a valid absolute URI. It is used by AuthURL and ExchangeCode.
+// The UI does not supply a redirect URI.
+// EMAIL_HMAC_SECRET is required: it must be a standard Base64-encoded value
+// that decodes to at least 32 bytes. It is used for HMAC-SHA256 hashing of
+// email addresses at mailbox registration. It is injected at runtime via
+// Infisical secrets-manager; it is never logged or exposed.
 type Config struct {
-	DatabaseURL        string
-	GRPCPort           int
-	MembershipAddr     string
-	LogLevel           slog.Level
-	EmailEncryptionKey []byte
+	DatabaseURL            string
+	GRPCPort               int
+	MembershipAddr         string
+	LogLevel               slog.Level
+	EmailEncryptionKey     []byte
+	GmailOAuthClientID     string
+	GmailOAuthClientSecret string
+	GmailOAuthRedirectURI  string
+	EmailHMACSecret        []byte
 }
 
 // Load reads configuration from environment variables and returns a populated
@@ -63,12 +80,39 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	gmailClientID := strings.TrimSpace(os.Getenv("GMAIL_OAUTH_CLIENT_ID"))
+	if gmailClientID == "" {
+		return Config{}, fmt.Errorf("GMAIL_OAUTH_CLIENT_ID is required")
+	}
+
+	gmailClientSecret := strings.TrimSpace(os.Getenv("GMAIL_OAUTH_CLIENT_SECRET"))
+	if gmailClientSecret == "" {
+		return Config{}, fmt.Errorf("GMAIL_OAUTH_CLIENT_SECRET is required")
+	}
+
+	redirectURI := strings.TrimSpace(os.Getenv("GMAIL_OAUTH_REDIRECT_URI"))
+	if redirectURI == "" {
+		return Config{}, fmt.Errorf("GMAIL_OAUTH_REDIRECT_URI is required")
+	}
+	if _, err := url.ParseRequestURI(redirectURI); err != nil {
+		return Config{}, fmt.Errorf("GMAIL_OAUTH_REDIRECT_URI must be a valid absolute URI: %w", err)
+	}
+
+	hmacKey, err := loadEmailHMACKey()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		DatabaseURL:        databaseURL,
-		GRPCPort:           grpcPort,
-		MembershipAddr:     membershipAddr,
-		LogLevel:           level,
-		EmailEncryptionKey: encKey,
+		DatabaseURL:            databaseURL,
+		GRPCPort:               grpcPort,
+		MembershipAddr:         membershipAddr,
+		LogLevel:               level,
+		EmailEncryptionKey:     encKey,
+		GmailOAuthClientID:     gmailClientID,
+		GmailOAuthClientSecret: gmailClientSecret,
+		GmailOAuthRedirectURI:  redirectURI,
+		EmailHMACSecret:        hmacKey,
 	}, nil
 }
 
@@ -76,10 +120,12 @@ func Load() (Config, error) {
 // logging. Secret values are never exposed.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{DatabaseURL:<redacted>, GRPCPort:%d, MembershipAddr:%s, LogLevel:%s, EmailEncryptionKey:<redacted>}",
+		"Config{DatabaseURL:<redacted>, GRPCPort:%d, MembershipAddr:%s, LogLevel:%s, EmailEncryptionKey:<redacted>, GmailOAuthClientID:%s, GmailOAuthRedirectURI:%s, EmailHMACSecret:<redacted>}",
 		c.GRPCPort,
 		c.MembershipAddr,
 		c.LogLevel,
+		c.GmailOAuthClientID,
+		c.GmailOAuthRedirectURI,
 	)
 }
 
@@ -97,6 +143,25 @@ func loadEmailEncryptionKey() ([]byte, error) {
 	}
 	if len(decoded) != 32 {
 		return nil, fmt.Errorf("EMAIL_TOKEN_ENCRYPTION_KEY must decode to exactly 32 bytes, got %d", len(decoded))
+	}
+	return decoded, nil
+}
+
+// loadEmailHMACKey reads EMAIL_HMAC_SECRET from the environment, standard
+// Base64-decodes it, and requires at least 32 decoded bytes (HMAC-SHA256
+// key). A missing, empty, or invalid key causes Load() to fail so the service
+// starts closed.
+func loadEmailHMACKey() ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv("EMAIL_HMAC_SECRET"))
+	if raw == "" {
+		return nil, fmt.Errorf("EMAIL_HMAC_SECRET is required")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("EMAIL_HMAC_SECRET must be standard Base64-encoded: %w", err)
+	}
+	if len(decoded) < 32 {
+		return nil, fmt.Errorf("EMAIL_HMAC_SECRET must decode to at least 32 bytes, got %d", len(decoded))
 	}
 	return decoded, nil
 }
