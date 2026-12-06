@@ -20,15 +20,19 @@ type PermissionChecker interface {
 
 // Service provides Email business logic with membership-based authorization.
 type Service struct {
-	permClient PermissionChecker
-	logger     *slog.Logger
+	permClient   PermissionChecker
+	mailboxStore MailboxStore
+	logger       *slog.Logger
 }
 
-// New creates a Service wired to the given membership permission checker.
-func New(permClient PermissionChecker, logger *slog.Logger) *Service {
+// New creates a Service wired to the given membership permission checker and
+// mailbox store. The mailbox store is injected so the service layer is
+// testable without a live database.
+func New(permClient PermissionChecker, mailboxStore MailboxStore, logger *slog.Logger) *Service {
 	return &Service{
-		permClient: permClient,
-		logger:     logger,
+		permClient:   permClient,
+		mailboxStore: mailboxStore,
+		logger:       logger,
 	}
 }
 

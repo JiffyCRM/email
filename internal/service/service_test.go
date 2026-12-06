@@ -38,7 +38,7 @@ func TestAuthorizeAllowed(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, slogTestLogger())
 
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMessageRead)
 	require.NoError(t, err)
@@ -52,7 +52,7 @@ func TestAuthorizeZeroOrganizationID(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, slogTestLogger())
 
 	err := svc.authorize(ctx, uuid.Nil, userID, permission.EmailMessageRead)
 	require.Error(t, err)
@@ -79,7 +79,7 @@ func TestAuthorizeDenied(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: false}
-	svc := New(fake, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, slogTestLogger())
 
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMessageRead)
 	require.Error(t, err)
@@ -93,7 +93,7 @@ func TestAuthorizeRPCError(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{err: errConnRefused}
-	svc := New(fake, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, slogTestLogger())
 
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMailboxRead)
 	require.Error(t, err)
@@ -106,7 +106,7 @@ func TestAuthorizeSensitiveReadNotInterchangeableWithOrdinaryRead(t *testing.T) 
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, slogTestLogger())
 
 	// Ordinary read succeeds.
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMessageRead)
@@ -125,7 +125,7 @@ func TestAuthorizeAllEightCodesDistinct(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, slogTestLogger())
 
 	codes := []string{
 		permission.EmailMailboxRead,
