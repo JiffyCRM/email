@@ -14,7 +14,7 @@ func resetEnv(t *testing.T) {
 
 func TestRunMissingGRPCPort(t *testing.T) {
 	resetEnv(t)
-	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=delete")
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
 	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 	err := run()
