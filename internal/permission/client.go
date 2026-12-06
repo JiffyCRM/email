@@ -102,3 +102,25 @@ func (c *Client) CheckPermissions(ctx context.Context, organizationID, internalI
 	}
 	return resp.GetAllowed(), nil
 }
+
+// ListMyOrganizations returns the list of organizations the authenticated user
+// is a member of. It extracts the authenticated internal user ID from the
+// context and attaches it as outgoing x-user-id metadata so the Membership
+// service can authenticate the caller.
+func (c *Client) ListMyOrganizations(ctx context.Context) ([]*membershipv1.Organization, error) {
+	actorID, ok := auth.UserIDFromContext(ctx)
+	if !ok {
+		return nil, fmt.Errorf("missing authenticated user identity in context")
+	}
+
+	md := metadata.New(map[string]string{"x-user-id": actorID.String()})
+	callCtx := metadata.NewOutgoingContext(ctx, md)
+	callCtx, cancel := context.WithTimeout(callCtx, requestTimeout)
+	defer cancel()
+
+	resp, err := c.client.ListMyOrganizations(callCtx, &membershipv1.ListMyOrganizationsRequest{})
+	if err != nil {
+		return nil, fmt.Errorf("membership ListMyOrganizations: %w", err)
+	}
+	return resp.GetOrganizations(), nil
+}

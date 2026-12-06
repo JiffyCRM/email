@@ -34,6 +34,11 @@ type MailboxStore interface {
 	RegisterMailbox(ctx context.Context, organizationID uuid.UUID, provider, providerAccountID string, emailAddressHash []byte) (*Mailbox, error)
 	RegisterMailboxTx(ctx context.Context, tx pgx.Tx, organizationID uuid.UUID, provider, providerAccountID string, emailAddressHash []byte) (*Mailbox, error)
 	DisconnectMailbox(ctx context.Context, organizationID, mailboxID uuid.UUID) error
+	GetMailboxOrganization(ctx context.Context, mailboxID uuid.UUID) (uuid.UUID, error)
+	// GetMailboxByIDAndOrg returns a mailbox only when it matches both
+	// mailboxID and organizationID. Returns ErrMailboxNotFound when no such
+	// mailbox exists. Used for authorization-scoped mailbox access.
+	GetMailboxByIDAndOrg(ctx context.Context, mailboxID, organizationID uuid.UUID) (*Mailbox, error)
 }
 
 var (
@@ -130,6 +135,47 @@ func (s *pgxMailboxStore) DisconnectMailbox(ctx context.Context, organizationID,
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+// getMailboxOrganizationQuery returns the organization_id for a mailbox.
+const getMailboxOrganizationQuery = `
+	SELECT organization_id
+	FROM connected_mailboxes
+	WHERE mailbox_id = $1
+`
+
+func (s *pgxMailboxStore) GetMailboxOrganization(ctx context.Context, mailboxID uuid.UUID) (uuid.UUID, error) {
+	var orgID uuid.UUID
+	err := s.pool.QueryRow(ctx, getMailboxOrganizationQuery, mailboxID).Scan(&orgID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, ErrMailboxNotFound
+		}
+		return uuid.Nil, err
+	}
+	return orgID, nil
+}
+
+const getMailboxByIDAndOrgQuery = `
+	SELECT mailbox_id, organization_id, provider, provider_account_id,
+		email_address_hash, status, created_at, updated_at
+	FROM connected_mailboxes
+	WHERE mailbox_id = $1 AND organization_id = $2
+`
+
+func (s *pgxMailboxStore) GetMailboxByIDAndOrg(ctx context.Context, mailboxID, organizationID uuid.UUID) (*Mailbox, error) {
+	var m Mailbox
+	err := s.pool.QueryRow(ctx, getMailboxByIDAndOrgQuery, mailboxID, organizationID).Scan(
+		&m.MailboxID, &m.OrganizationID, &m.Provider, &m.ProviderAccountID,
+		&m.EmailAddressHash, &m.Status, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrMailboxNotFound
+		}
+		return nil, err
+	}
+	return &m, nil
 }
 
 // validateRegisterInputs rejects empty or invalid registration inputs.

@@ -16,6 +16,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -31,6 +32,7 @@ import (
 	"github.com/JiffyCRM/email/internal/oauth"
 	"github.com/JiffyCRM/email/internal/permission"
 	"github.com/JiffyCRM/email/internal/provider"
+	membershipv1 "github.com/JiffyCRM/membership/api/membership/v1"
 )
 
 // PermissionChecker is the membership authorization interface, injected so the
@@ -38,6 +40,10 @@ import (
 // email/internal/permission.Client satisfies this interface.
 type PermissionChecker interface {
 	CheckPermission(ctx context.Context, organizationID, internalID uuid.UUID, code string) (bool, error)
+	// ListMyOrganizations returns the organizations the authenticated user is a
+	// member of. Used to validate organization-scoped access before touching
+	// any mailbox or credential data.
+	ListMyOrganizations(ctx context.Context) ([]*membershipv1.Organization, error)
 }
 
 // TokenStore is the exported interface for E26's encrypted token persistence.
@@ -59,6 +65,37 @@ type TokenStore interface {
 		tx pgx.Tx,
 		mailboxID uuid.UUID,
 	) (*oauth.TokenCredential, error)
+	// AcquireRefreshLeaseTx atomically acquires a refresh lease on the
+	// credential row for the given mailbox. Returns the decrypted refresh
+	// token and expiry. E27 addition.
+	AcquireRefreshLeaseTx(
+		ctx context.Context,
+		tx pgx.Tx,
+		mailboxID uuid.UUID,
+		leaseToken uuid.UUID,
+		leaseDurationSeconds int,
+	) (*oauth.TokenCredential, error)
+	// ReleaseRefreshLeaseTx conditionally releases the refresh lease. E27
+	// addition.
+	ReleaseRefreshLeaseTx(
+		ctx context.Context,
+		tx pgx.Tx,
+		mailboxID uuid.UUID,
+		leaseToken uuid.UUID,
+	) error
+	// StoreRefreshedTokensTx persists refreshed token credentials with lease
+	// ownership verification. E27 addition.
+	StoreRefreshedTokensTx(
+		ctx context.Context,
+		tx pgx.Tx,
+		mailboxID uuid.UUID,
+		leaseToken uuid.UUID,
+		accessToken string,
+		refreshToken string,
+		expiry time.Time,
+		scopes []string,
+		tokenType string,
+	) error
 }
 
 // Service provides Email business logic with membership-based authorization
@@ -75,6 +112,8 @@ type Service struct {
 	gmailClientSecret string
 	scopes            []string
 	hmacKey           []byte
+	providerTimeout   time.Duration
+	tx2Deadline       time.Duration
 	gmailProvider     provider.OAuthProvider
 }
 
@@ -93,6 +132,7 @@ func New(
 	gmailClientSecret string,
 	scopes []string,
 	hmacKey []byte,
+	providerTimeout time.Duration,
 	gmailProvider provider.OAuthProvider,
 	logger *slog.Logger,
 ) *Service {
@@ -108,6 +148,8 @@ func New(
 		gmailClientSecret: gmailClientSecret,
 		scopes:            scopes,
 		hmacKey:           hmacKey,
+		providerTimeout:   providerTimeout,
+		tx2Deadline:       15 * time.Second,
 		gmailProvider:     gmailProvider,
 	}
 }
@@ -476,6 +518,248 @@ func (s *Service) CompleteAuth(
 		EmailAddressHash:  emailAddressHash,
 		ConnectedAt:       time.Now(),
 	}, nil
+}
+
+// RefreshAccessToken refreshes an expired Gmail access token using the stored
+// refresh token. It is internal-only; no E54 gRPC RPC is added.
+//
+// The method serializes concurrent refresh attempts using a PostgreSQL-based
+// per-mailbox refresh lease. No database transaction remains open during the
+// Google HTTP request.
+//
+// Steps:
+//  1. Authenticate user via x-user-id context
+//  2. Validate organizationID UUID
+//  3. Verify caller membership in the organization via ListMyOrganizations
+//  4. Check email.mailbox.manage permission (outside transaction)
+//  5. Tx1: Acquire refresh lease (lock mailbox, lock credential, atomic lease)
+//  6. If no refresh token: release lease, return FailedPrecondition
+//  7. Call Google RefreshToken (outside transaction, bounded context)
+//  8. Tx2: Persist new credentials with lease verification (fenced)
+//  9. Return new access token
+func (s *Service) RefreshAccessToken(
+	ctx context.Context,
+	organizationID uuid.UUID,
+	mailboxID uuid.UUID,
+) (*provider.TokenInfo, error) {
+	// 1. Authenticate user via x-user-id context
+	userID, err := currentUserID(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. Validate organizationID UUID
+	if err := validateOrganizationID(organizationID); err != nil {
+		return nil, err
+	}
+
+	// 3. Verify caller membership in the organization via ListMyOrganizations.
+	// This uses Membership's authoritative membership list to determine whether
+	// the caller belongs to the requested organization, before any mailbox or
+	// credential data is accessed.
+	orgs, err := s.permClient.ListMyOrganizations(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, fmt.Sprintf("membership lookup failed: %v", err))
+	}
+	memberOfOrg := false
+	for _, org := range orgs {
+		orgID, parseErr := uuid.Parse(org.OrganizationId)
+		if parseErr != nil {
+			continue
+		}
+		if orgID == organizationID {
+			memberOfOrg = true
+			break
+		}
+	}
+	if !memberOfOrg {
+		return nil, status.Error(codes.NotFound, "mailbox not found")
+	}
+
+	// 4. Check email.mailbox.manage permission (outside transaction)
+	if err := s.authorize(ctx, organizationID, userID, permission.EmailMailboxManage); err != nil {
+		return nil, err
+	}
+
+	// 6. Validate mailboxID before any mailbox-specific database access.
+	if mailboxID == uuid.Nil {
+		return nil, status.Error(codes.InvalidArgument, "mailbox_id is required")
+	}
+
+	// 5. Fetch mailbox scoped by both mailboxID and organizationID.
+	if _, err := s.mailboxStore.GetMailboxByIDAndOrg(ctx, mailboxID, organizationID); err != nil {
+		if err == ErrMailboxNotFound {
+			return nil, status.Error(codes.NotFound, "mailbox not found")
+		}
+		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to load mailbox: %v", err))
+	}
+
+	// Compute lease TTL: provider timeout + 20 seconds, minimum 30 seconds.
+	leaseTTL := s.providerTimeout + 20*time.Second
+	if leaseTTL < 30*time.Second {
+		leaseTTL = 30 * time.Second
+	}
+	leaseDurationSeconds := int(leaseTTL.Seconds())
+
+	// Generate a cryptographically random lease token.
+	leaseToken := uuid.New()
+
+	// 5. Tx1: Acquire refresh lease
+	tx1, err := s.beginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	cred, err := s.tokenStore.AcquireRefreshLeaseTx(
+		ctx,
+		tx1,
+		mailboxID,
+		leaseToken,
+		leaseDurationSeconds,
+	)
+	if err != nil {
+		tx1.Rollback(ctx)
+		return nil, mapDBError(err)
+	}
+	if err := tx1.Commit(ctx); err != nil {
+		return nil, mapDBError(err)
+	}
+
+	// 6. If no refresh token: release lease, return FailedPrecondition
+	if strings.TrimSpace(cred.RefreshToken) == "" {
+		if relErr := s.releaseLease(ctx, mailboxID, leaseToken); relErr != nil {
+			s.logger.Warn("failed to release lease after missing refresh token",
+				"mailbox_id", mailboxID, "error", relErr)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "no refresh token available")
+	}
+
+	// Check if the access token is still valid (with 5-minute buffer).
+	// If so, release the lease and return the existing token without
+	// calling the provider.
+	expiryBuffer := 5 * time.Minute
+	if cred.Expiry.After(time.Now().Add(expiryBuffer)) {
+		if relErr := s.releaseLease(ctx, mailboxID, leaseToken); relErr != nil {
+			s.logger.Warn("failed to release lease after returning cached token",
+				"mailbox_id", mailboxID, "error", relErr)
+		}
+		return &provider.TokenInfo{
+			AccessToken:  cred.AccessToken,
+			RefreshToken: cred.RefreshToken,
+			Expiry:       cred.Expiry,
+			TokenType:    cred.TokenType,
+		}, nil
+	}
+
+	// 7. Call Google RefreshToken (outside transaction, bounded context)
+	refreshCtx, cancel := context.WithTimeout(ctx, s.providerTimeout)
+	defer cancel()
+	tokenInfo, err := s.gmailProvider.RefreshToken(refreshCtx, cred.RefreshToken)
+	if err != nil {
+		// Release lease on provider failure
+		if relErr := s.releaseLease(ctx, mailboxID, leaseToken); relErr != nil {
+			s.logger.Warn("failed to release lease after provider error",
+				"mailbox_id", mailboxID, "error", relErr)
+		}
+		if providerErr, ok := err.(*provider.ProviderError); ok {
+			if providerErr.Code == "invalid_grant" {
+				return nil, status.Error(codes.FailedPrecondition, "refresh token revoked or invalid")
+			}
+		}
+		return nil, status.Error(codes.Internal, fmt.Sprintf("token refresh failed: %v", err))
+	}
+	if tokenInfo == nil {
+		// Provider returned a nil result with no error; treat as internal failure.
+		if relErr := s.releaseLease(ctx, mailboxID, leaseToken); relErr != nil {
+			s.logger.Warn("failed to release lease after nil provider result",
+				"mailbox_id", mailboxID, "error", relErr)
+		}
+		return nil, status.Error(codes.Internal, "token refresh returned nil result")
+	}
+
+	// 8. Tx2: Persist new credentials with lease verification (fenced).
+	// The entire Tx2 operation is bounded by a 15-second deadline covering
+	// lock waits, encryption/decryption, SQL execution, and commit.
+	tx2Ctx, tx2Cancel := context.WithTimeout(ctx, s.tx2Deadline)
+	defer tx2Cancel()
+	tx2, err := s.beginTx(tx2Ctx, pgx.TxOptions{})
+	if err != nil {
+		// Release lease before returning
+		if relErr := s.releaseLease(ctx, mailboxID, leaseToken); relErr != nil {
+			s.logger.Warn("failed to release lease before db error",
+				"mailbox_id", mailboxID, "error", relErr)
+		}
+		return nil, mapDBError(err)
+	}
+	// Rollback cleanup uses a separate bounded context so it is not blocked by
+	// the expired Tx2 deadline. A canceled Tx2 context would prevent rollback
+	// from completing, potentially leaving an open transaction.
+	rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rollbackCancel()
+	if err := s.tokenStore.StoreRefreshedTokensTx(
+		tx2Ctx,
+		tx2,
+		mailboxID,
+		leaseToken,
+		tokenInfo.AccessToken,
+		tokenInfo.RefreshToken,
+		tokenInfo.Expiry,
+		s.scopes,
+		tokenInfo.TokenType,
+	); err != nil {
+		tx2.Rollback(rollbackCtx)
+		return nil, mapDBError(err)
+	}
+	if err := tx2.Commit(tx2Ctx); err != nil {
+		return nil, mapDBError(err)
+	}
+
+	// 9. Return new access token
+	return &provider.TokenInfo{
+		AccessToken:  tokenInfo.AccessToken,
+		RefreshToken: tokenInfo.RefreshToken,
+		Expiry:       tokenInfo.Expiry,
+		TokenType:    tokenInfo.TokenType,
+	}, nil
+}
+
+// releaseLease conditionally releases a refresh lease using a short-lived
+// transaction. It is called after Tx1 has committed (e.g., when no refresh
+// token exists, or when the provider call fails). If the transaction cannot
+// be started, the error is returned and the caller logs it; the lease will
+// expire naturally via its TTL.
+func (s *Service) releaseLease(
+	ctx context.Context,
+	mailboxID uuid.UUID,
+	leaseToken uuid.UUID,
+) error {
+	releaseTx, err := s.beginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer releaseTx.Rollback(ctx)
+	if err := s.tokenStore.ReleaseRefreshLeaseTx(
+		ctx,
+		releaseTx,
+		mailboxID,
+		leaseToken,
+	); err != nil {
+		return err
+	}
+	return releaseTx.Commit(ctx)
+}
+
+// mapDBError maps pgx/database errors to gRPC status codes. Context
+// deadline and cancellation errors are mapped to their corresponding gRPC
+// codes rather than being masked as codes.Internal. Genuine database
+// failures remain codes.Internal.
+func mapDBError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return status.Error(codes.DeadlineExceeded, "database operation deadline exceeded")
+	}
+	if errors.Is(err, context.Canceled) {
+		return status.Error(codes.Canceled, "database operation canceled")
+	}
+	return status.Error(codes.Internal, fmt.Sprintf("database operation failed: %v", err))
 }
 
 // computeEmailHMAC computes HMAC-SHA256 of the normalized email address using

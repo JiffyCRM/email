@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/JiffyCRM/email/internal/auth"
+	membershipv1 "github.com/JiffyCRM/membership/api/membership/v1"
 )
 
 // fakeTokenStore implements TokenStore for testing in mailbox tests.
@@ -25,6 +26,7 @@ type fakeMailboxStore struct {
 	listCalls         int
 	registerCalls     int
 	disconnectCalls   int
+	getMailboxCalls   int
 	lastRegisterOrg   uuid.UUID
 	lastDisconnectOrg uuid.UUID
 	lastDisconnectID  uuid.UUID
@@ -91,6 +93,23 @@ func (f *fakeMailboxStore) DisconnectMailbox(ctx context.Context, organizationID
 	return nil
 }
 
+func (f *fakeMailboxStore) GetMailboxOrganization(ctx context.Context, mailboxID uuid.UUID) (uuid.UUID, error) {
+	m, ok := f.mailboxes[mailboxID]
+	if !ok {
+		return uuid.Nil, ErrMailboxNotFound
+	}
+	return m.OrganizationID, nil
+}
+
+func (f *fakeMailboxStore) GetMailboxByIDAndOrg(ctx context.Context, mailboxID, organizationID uuid.UUID) (*Mailbox, error) {
+	f.getMailboxCalls++
+	m, ok := f.mailboxes[mailboxID]
+	if !ok || m.OrganizationID != organizationID {
+		return nil, ErrMailboxNotFound
+	}
+	return &m, nil
+}
+
 // denyPermissionChecker denies every permission check.
 type denyPermissionChecker struct{}
 
@@ -98,18 +117,31 @@ func (d denyPermissionChecker) CheckPermission(context.Context, uuid.UUID, uuid.
 	return false, nil
 }
 
+func (d denyPermissionChecker) ListMyOrganizations(context.Context) ([]*membershipv1.Organization, error) {
+	return nil, nil
+}
+
 // allowPermissionChecker allows every permission check.
-type allowPermissionChecker struct{}
+type allowPermissionChecker struct {
+	organizations []*membershipv1.Organization
+}
 
 func (a allowPermissionChecker) CheckPermission(context.Context, uuid.UUID, uuid.UUID, string) (bool, error) {
 	return true, nil
+}
+
+func (a allowPermissionChecker) ListMyOrganizations(context.Context) ([]*membershipv1.Organization, error) {
+	if a.organizations != nil {
+		return a.organizations, nil
+	}
+	return nil, nil
 }
 
 func TestListMailboxesRequiresMailboxRead(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(denyPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(denyPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.ListMailboxes(ctx, orgID)
 	require.Error(t, err)
@@ -121,7 +153,7 @@ func TestRegisterMailboxRequiresMailboxManage(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(denyPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(denyPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.RegisterMailbox(ctx, orgID, "gmail", "sub123", []byte("hash"))
 	require.Error(t, err)
@@ -134,7 +166,7 @@ func TestDisconnectMailboxRequiresMailboxManage(t *testing.T) {
 	orgID := uuid.New()
 	mailboxID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(denyPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(denyPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	err := svc.DisconnectMailbox(ctx, orgID, mailboxID)
 	require.Error(t, err)
@@ -147,7 +179,7 @@ func TestListMailboxesOrgIsolation(t *testing.T) {
 	orgA := uuid.New()
 	orgB := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.RegisterMailbox(ctx, orgA, "gmail", "sub-a", bytes.Repeat([]byte{0xab}, 32))
 	require.NoError(t, err)
@@ -168,7 +200,7 @@ func TestDisconnectMailboxOrgIsolation(t *testing.T) {
 	orgA := uuid.New()
 	orgB := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	m, err := svc.RegisterMailbox(ctx, orgA, "gmail", "sub-a", bytes.Repeat([]byte{0xab}, 32))
 	require.NoError(t, err)
@@ -195,7 +227,7 @@ func TestRegisterMailboxValid(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	hash := bytes.Repeat([]byte{0xab}, 32)
 	m, err := svc.RegisterMailbox(ctx, orgID, "gmail", "google-sub-123", hash)
@@ -212,7 +244,7 @@ func TestRegisterMailboxDuplicateHandledPredictably(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.RegisterMailbox(ctx, orgID, "gmail", "google-sub-123", bytes.Repeat([]byte{0xab}, 32))
 	require.NoError(t, err)
@@ -230,7 +262,7 @@ func TestRegisterMailboxDuplicateHandledPredictably(t *testing.T) {
 func TestRegisterMailboxRejectsInvalidOrganizationID(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.RegisterMailbox(ctx, uuid.Nil, "gmail", "sub", []byte("hash"))
 	require.Error(t, err)
@@ -241,7 +273,7 @@ func TestRegisterMailboxRejectsInvalidHashLength(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	// 31-byte hash must be rejected.
 	_, err := svc.RegisterMailbox(ctx, orgID, "gmail", "sub", bytes.Repeat([]byte{0xab}, 31))
@@ -263,7 +295,7 @@ func TestRegisterMailboxRejectsEmptyInputs(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.RegisterMailbox(ctx, orgID, "", "sub", []byte("hash"))
 	require.Error(t, err)
@@ -286,7 +318,7 @@ func TestDisconnectMailboxExistingBecomesDisconnected(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	m, err := svc.RegisterMailbox(ctx, orgID, "gmail", "sub", bytes.Repeat([]byte{0xab}, 32))
 	require.NoError(t, err)
@@ -304,7 +336,7 @@ func TestDisconnectMailboxRepeatedPredictably(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	m, err := svc.RegisterMailbox(ctx, orgID, "gmail", "sub", bytes.Repeat([]byte{0xab}, 32))
 	require.NoError(t, err)
@@ -317,7 +349,7 @@ func TestDisconnectMailboxRejectsZeroMailboxID(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	err := svc.DisconnectMailbox(ctx, orgID, uuid.Nil)
 	require.Error(t, err)
@@ -330,7 +362,7 @@ func TestDisconnectMailboxMissingOrForeign(t *testing.T) {
 	orgID := uuid.New()
 	otherOrg := uuid.New()
 	store := newFakeMailboxStore()
-	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(allowPermissionChecker{}, store, &fakeOAuthStore{}, &fakeTokenStore{}, nil, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	missingID := uuid.New()
 	err := svc.DisconnectMailbox(ctx, orgID, missingID)

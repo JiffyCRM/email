@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -18,23 +19,37 @@ import (
 	"github.com/JiffyCRM/email/internal/oauth"
 	"github.com/JiffyCRM/email/internal/permission"
 	"github.com/JiffyCRM/email/internal/provider"
+	membershipv1 "github.com/JiffyCRM/membership/api/membership/v1"
 )
 
 // fakePermissionChecker implements PermissionChecker for testing. It records
-// the last call arguments and returns a configurable result.
+// call arguments, call counters, and call order for sequence verification.
 type fakePermissionChecker struct {
-	lastOrgID    uuid.UUID
-	lastInternal uuid.UUID
-	lastCode     string
-	allowed      bool
-	err          error
+	lastOrgID             uuid.UUID
+	lastInternal          uuid.UUID
+	lastCode              string
+	allowed               bool
+	err                   error
+	listOrgs              []*membershipv1.Organization
+	listOrgsErr           error
+	listOrgsCalled        bool
+	checkPermissionCalled bool
+	callOrder             []string // records "ListMyOrganizations" and "CheckPermission" in call order
 }
 
 func (f *fakePermissionChecker) CheckPermission(ctx context.Context, orgID, internalID uuid.UUID, code string) (bool, error) {
 	f.lastOrgID = orgID
 	f.lastInternal = internalID
 	f.lastCode = code
+	f.checkPermissionCalled = true
+	f.callOrder = append(f.callOrder, "CheckPermission")
 	return f.allowed, f.err
+}
+
+func (f *fakePermissionChecker) ListMyOrganizations(ctx context.Context) ([]*membershipv1.Organization, error) {
+	f.listOrgsCalled = true
+	f.callOrder = append(f.callOrder, "ListMyOrganizations")
+	return f.listOrgs, f.listOrgsErr
 }
 
 // fakeOAuthStore implements OAuthStore for testing. It records the last call
@@ -103,6 +118,16 @@ func (f *fakeOAuthStore) StoreAuthRequest(
 // fakeTokenStore implements TokenStore for testing.
 type fakeTokenStore struct {
 	storeErr error
+	// acquireResult is returned by AcquireRefreshLeaseTx when non-nil.
+	acquireResult *oauth.TokenCredential
+	// acquireCalled tracks whether AcquireRefreshLeaseTx was invoked.
+	acquireCalled bool
+	// storeRefreshedCalled tracks whether StoreRefreshedTokensTx was invoked.
+	storeRefreshedCalled bool
+	// storeRefreshedLastLeaseToken records the last lease token passed.
+	storeRefreshedLastLeaseToken uuid.UUID
+	// storeRefreshedErr is returned by StoreRefreshedTokensTx when non-nil.
+	storeRefreshedErr error
 }
 
 func (f *fakeTokenStore) StoreEncryptedTokensTx(
@@ -126,13 +151,52 @@ func (f *fakeTokenStore) RetrieveEncryptedTokensTx(
 	return nil, nil
 }
 
+func (f *fakeTokenStore) AcquireRefreshLeaseTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	mailboxID uuid.UUID,
+	leaseToken uuid.UUID,
+	leaseDurationSeconds int,
+) (*oauth.TokenCredential, error) {
+	f.acquireCalled = true
+	if f.storeErr != nil {
+		return nil, f.storeErr
+	}
+	return f.acquireResult, nil
+}
+
+func (f *fakeTokenStore) ReleaseRefreshLeaseTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	mailboxID uuid.UUID,
+	leaseToken uuid.UUID,
+) error {
+	return f.storeErr
+}
+
+func (f *fakeTokenStore) StoreRefreshedTokensTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	mailboxID uuid.UUID,
+	leaseToken uuid.UUID,
+	accessToken string,
+	refreshToken string,
+	expiry time.Time,
+	scopes []string,
+	tokenType string,
+) error {
+	f.storeRefreshedCalled = true
+	f.storeRefreshedLastLeaseToken = leaseToken
+	return f.storeRefreshedErr
+}
+
 func TestAuthorizeAllowed(t *testing.T) {
 	ctx := auth.NewContextWithUserID(context.Background(), uuid.New())
 	orgID := uuid.New()
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMessageRead)
 	require.NoError(t, err)
@@ -146,7 +210,7 @@ func TestAuthorizeZeroOrganizationID(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	err := svc.authorize(ctx, uuid.Nil, userID, permission.EmailMessageRead)
 	require.Error(t, err)
@@ -173,7 +237,7 @@ func TestAuthorizeDenied(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: false}
-	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMailboxRead)
 	require.Error(t, err)
@@ -187,7 +251,7 @@ func TestAuthorizeRPCError(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{err: errConnRefused}
-	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMailboxRead)
 	require.Error(t, err)
@@ -200,7 +264,7 @@ func TestAuthorizeSensitiveReadNotInterchangeableWithOrdinaryRead(t *testing.T) 
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	// Ordinary read succeeds.
 	err := svc.authorize(ctx, orgID, userID, permission.EmailMessageRead)
@@ -219,7 +283,7 @@ func TestAuthorizeAllEightCodesDistinct(t *testing.T) {
 	userID := uuid.New()
 
 	fake := &fakePermissionChecker{allowed: true}
-	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fake, &fakeMailboxStore{}, &fakeOAuthStore{}, &fakeTokenStore{}, beginTxMock, "", "", "", []string{}, []byte{}, 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	codes := []string{
 		permission.EmailMailboxRead,
@@ -268,6 +332,7 @@ type fakeOAuthProvider struct {
 	userInfo       *provider.UserInfo
 	err            error
 	exchangeCalled bool
+	refreshCalled  bool
 }
 
 func (f *fakeOAuthProvider) Name() string { return "gmail" }
@@ -279,6 +344,7 @@ func (f *fakeOAuthProvider) ExchangeCode(ctx context.Context, code, redirectURI 
 	return f.token, f.err
 }
 func (f *fakeOAuthProvider) RefreshToken(ctx context.Context, refreshToken string) (*provider.TokenInfo, error) {
+	f.refreshCalled = true
 	return f.token, f.err
 }
 func (f *fakeOAuthProvider) UserInfo(ctx context.Context, accessToken string) (*provider.UserInfo, error) {
@@ -440,7 +506,7 @@ func TestCompleteAuthSuccess(t *testing.T) {
 		},
 	}
 
-	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	result, err := svc.CompleteAuth(
 		ctx,
@@ -494,7 +560,7 @@ func TestCompleteAuthAccessDenied(t *testing.T) {
 	fakeToken := &fakeTokenStore{}
 	fakeProvider := &fakeOAuthProvider{}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	result, err := svc.CompleteAuth(
 		ctx,
@@ -547,7 +613,7 @@ func TestCompleteAuthErrorOutcome(t *testing.T) {
 	fakeToken := &fakeTokenStore{}
 	fakeProvider := &fakeOAuthProvider{}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	result, err := svc.CompleteAuth(
 		ctx,
@@ -587,7 +653,7 @@ func TestCompleteAuthNoCodeExchangeForAccessDenied(t *testing.T) {
 	fakeToken := &fakeTokenStore{}
 	fakeProvider := &fakeOAuthProvider{}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -623,7 +689,7 @@ func TestCompleteAuthPermissionDenied(t *testing.T) {
 		},
 	}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, &fakeTokenStore{}, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, &fakeTokenStore{}, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -684,7 +750,7 @@ func TestCompleteAuthStateConsumptionFailure(t *testing.T) {
 		},
 	}
 
-	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -737,7 +803,7 @@ func TestCompleteAuthUserInfoFailure(t *testing.T) {
 		err:      status.Error(codes.Internal, "userinfo failed"),
 	}
 
-	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -793,7 +859,7 @@ func TestCompleteAuthNilUserInfo(t *testing.T) {
 		userInfo: nil,
 	}
 
-	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -858,7 +924,7 @@ func TestCompleteAuthMailboxRegistrationFailure(t *testing.T) {
 	}
 	fakeMailbox := &fakeMailboxStore{registerErr: storeErr}
 
-	svc := New(fakePerm, fakeMailbox, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, fakeMailbox, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -922,7 +988,7 @@ func TestCompleteAuthTokenStorageFailure(t *testing.T) {
 	}
 	fakeMailbox := newFakeMailboxStore()
 
-	svc := New(fakePerm, fakeMailbox, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, fakeMailbox, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -961,7 +1027,7 @@ func TestCompleteAuthInvalidOutcomeType(t *testing.T) {
 		},
 	}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, &fakeTokenStore{}, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, &fakeTokenStore{}, beginTxMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -985,7 +1051,7 @@ func TestCompleteAuthStateNotFound(t *testing.T) {
 		lookupErr: status.Error(codes.NotFound, "oauth state not found"),
 	}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, &fakeTokenStore{}, nil, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), &fakeOAuthProvider{}, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, &fakeTokenStore{}, nil, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, &fakeOAuthProvider{}, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -1075,7 +1141,7 @@ func TestCompleteAuthBeginTxFailure(t *testing.T) {
 		userInfo: &provider.UserInfo{ProviderAccountID: "google-sub-123", Email: "user@example.com"},
 	}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxFailMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxFailMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -1131,7 +1197,7 @@ func TestCompleteAuthCommitFailure(t *testing.T) {
 		userInfo: &provider.UserInfo{ProviderAccountID: "google-sub-123", Email: "user@example.com"},
 	}
 
-	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, commitFailTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, commitFailTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -1183,7 +1249,7 @@ func TestCompleteAuthAccessDeniedNoSideEffects(t *testing.T) {
 	fakeToken := &fakeTokenStore{}
 	fakeProvider := &fakeOAuthProvider{}
 
-	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	result, err := svc.CompleteAuth(
 		ctx,
@@ -1240,7 +1306,7 @@ func TestCompleteAuthErrorOutcomeNoSideEffects(t *testing.T) {
 	fakeToken := &fakeTokenStore{}
 	fakeProvider := &fakeOAuthProvider{}
 
-	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	result, err := svc.CompleteAuth(
 		ctx,
@@ -1289,7 +1355,7 @@ func TestCompleteAuthInvalidStateNotConsumed(t *testing.T) {
 		userInfo: &provider.UserInfo{ProviderAccountID: "google-sub-123", Email: "user@example.com"},
 	}
 
-	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), fakeProvider, slogTestLogger())
+	svc := New(fakePerm, &fakeMailboxStore{}, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
 
 	_, err := svc.CompleteAuth(
 		ctx,
@@ -1305,4 +1371,613 @@ func TestCompleteAuthInvalidStateNotConsumed(t *testing.T) {
 	// called even when state consumption later fails.
 	require.True(t, fakeProvider.exchangeCalled, "ExchangeCode is called before state consumption")
 	// No mailbox registration or token storage when state is not consumed.
+}
+
+// TestRefreshAccessTokenSuccess verifies that when the access token is
+// expired, RefreshAccessToken acquires a lease, calls the provider, persists
+// new credentials, and returns the new access token.
+func TestRefreshAccessTokenSuccess(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{
+		acquireResult: &oauth.TokenCredential{
+			RefreshToken: "old-refresh-token",
+			Expiry:       time.Now().Add(-time.Hour), // expired
+		},
+	}
+	fakeProvider := &fakeOAuthProvider{
+		token: &provider.TokenInfo{
+			AccessToken:  "new-access-token",
+			RefreshToken: "new-refresh-token",
+			Expiry:       time.Now().Add(time.Hour),
+			TokenType:    "Bearer",
+		},
+	}
+
+	svc := New(fakePerm, newFakeMailboxStore(), fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	// Set up mailbox organization
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	// Recreate svc with the store that has the mailbox
+	svc = New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	result, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.NoError(t, err)
+	require.Equal(t, "new-access-token", result.AccessToken)
+	require.Equal(t, "new-refresh-token", result.RefreshToken)
+	require.True(t, fakeProvider.refreshCalled, "RefreshToken should be called")
+	require.True(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should be called")
+	require.Equal(t, fakeProvider.refreshCalled, true)
+	// Verify call order: membership -> permission -> mailbox -> lease -> refresh -> persist
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder[:2])
+	require.True(t, store.getMailboxCalls > 0, "GetMailboxByIDAndOrg should be called")
+	require.True(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx should be called")
+}
+
+// TestRefreshAccessTokenNotExpired verifies that when the access token is
+// still valid, RefreshAccessToken returns it without calling the provider.
+func TestRefreshAccessTokenNotExpired(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{
+		acquireResult: &oauth.TokenCredential{
+			RefreshToken: "old-refresh-token",
+			Expiry:       time.Now().Add(time.Hour), // not expired
+		},
+	}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	result, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.NoError(t, err)
+	require.Equal(t, "old-refresh-token", result.RefreshToken)
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called when not expired")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	// Verify call order: membership -> permission -> mailbox -> lease -> cached return (no refresh)
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder[:2])
+	require.True(t, store.getMailboxCalls > 0, "GetMailboxByIDAndOrg should be called")
+	require.True(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx should be called")
+}
+
+// TestRefreshAccessTokenNoRefreshToken verifies that when there is no
+// refresh token, RefreshAccessToken returns FailedPrecondition and releases
+// the lease.
+func TestRefreshAccessTokenNoRefreshToken(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{
+		acquireResult: &oauth.TokenCredential{
+			RefreshToken: "", // no refresh token
+			Expiry:       time.Now().Add(-time.Hour),
+		},
+	}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	// Verify call order: membership -> permission -> mailbox -> lease (no refresh, no persist)
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder[:2])
+	require.True(t, store.getMailboxCalls > 0, "GetMailboxByIDAndOrg should be called")
+	require.True(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx should be called")
+}
+
+// TestRefreshAccessTokenProviderError verifies that when the provider
+// returns an error, RefreshAccessToken returns an error and releases the
+// lease.
+func TestRefreshAccessTokenProviderError(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{
+		acquireResult: &oauth.TokenCredential{
+			RefreshToken: "old-refresh-token",
+			Expiry:       time.Now().Add(-time.Hour),
+		},
+	}
+	fakeProvider := &fakeOAuthProvider{
+		err: status.Error(codes.Internal, "provider error"),
+	}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.True(t, fakeProvider.refreshCalled, "RefreshToken should be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	// Verify call order: membership -> permission -> mailbox -> lease -> refresh (no persist)
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder[:2])
+	require.True(t, store.getMailboxCalls > 0, "GetMailboxByIDAndOrg should be called")
+	require.True(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx should be called")
+}
+
+// TestRefreshAccessTokenPersistenceFailure verifies that when token
+// persistence fails, RefreshAccessToken returns an error.
+func TestRefreshAccessTokenPersistenceFailure(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{
+		acquireResult: &oauth.TokenCredential{
+			RefreshToken: "old-refresh-token",
+			Expiry:       time.Now().Add(-time.Hour),
+		},
+		storeRefreshedErr: status.Error(codes.Internal, "persistence failed"),
+	}
+	fakeProvider := &fakeOAuthProvider{
+		token: &provider.TokenInfo{
+			AccessToken:  "new-access-token",
+			RefreshToken: "new-refresh-token",
+			Expiry:       time.Now().Add(time.Hour),
+			TokenType:    "Bearer",
+		},
+	}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.True(t, fakeProvider.refreshCalled, "RefreshToken should be called")
+	require.True(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should be called")
+	// Verify call order: membership -> permission -> mailbox -> lease -> refresh -> persist
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder[:2])
+	require.True(t, store.getMailboxCalls > 0, "GetMailboxByIDAndOrg should be called")
+	require.True(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx should be called")
+}
+
+// TestRefreshAccessTokenPermissionDenied verifies that when the caller
+// lacks email.mailbox.manage, RefreshAccessToken returns PermissionDenied.
+func TestRefreshAccessTokenPermissionDenied(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: false,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	require.True(t, fakePerm.listOrgsCalled, "ListMyOrganizations should be called")
+	require.True(t, fakePerm.checkPermissionCalled, "CheckPermission should be called")
+	require.Zero(t, store.getMailboxCalls, "GetMailboxByIDAndOrg must not be called when permission is denied")
+	require.Zero(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called when permission is denied")
+	// Membership must be validated before permission check.
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder)
+}
+
+// TestRefreshAccessTokenMissingMailbox verifies that when the mailbox does
+// not exist, RefreshAccessToken returns NotFound.
+func TestRefreshAccessTokenMissingMailbox(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	// No mailbox added - GetMailboxByIDAndOrg returns NotFound
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	require.True(t, fakePerm.listOrgsCalled, "ListMyOrganizations should be called")
+	require.Equal(t, orgID, fakePerm.lastOrgID, "CheckPermission should be called with the requested orgID")
+	require.Equal(t, permission.EmailMailboxManage, fakePerm.lastCode, "CheckPermission should check email.mailbox.manage")
+	require.True(t, store.getMailboxCalls > 0, "GetMailboxByIDAndOrg should be called")
+	require.False(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called when mailbox is missing")
+	// Membership and permission must precede mailbox lookup.
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder)
+}
+
+// TestRefreshAccessTokenCrossOrganization verifies that when the mailbox
+// belongs to a different organization, RefreshAccessToken returns NotFound,
+// indistinguishable from a nonexistent mailbox.
+func TestRefreshAccessTokenCrossOrganization(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	otherOrgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    otherOrgID, // different org
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	require.True(t, fakePerm.listOrgsCalled, "ListMyOrganizations should be called")
+	require.Equal(t, orgID, fakePerm.lastOrgID, "CheckPermission should be called with the requested orgID")
+	require.Equal(t, permission.EmailMailboxManage, fakePerm.lastCode, "CheckPermission should check email.mailbox.manage")
+	require.True(t, store.getMailboxCalls > 0, "GetMailboxByIDAndOrg should be called")
+	require.False(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called for cross-organization mailbox")
+	// Membership and permission must precede mailbox lookup.
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder)
+}
+
+// TestRefreshAccessTokenInvalidOrgID verifies that an invalid organization
+// UUID returns InvalidArgument before any Membership or database calls.
+func TestRefreshAccessTokenInvalidOrgID(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{allowed: true}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, uuid.Nil, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.False(t, fakePerm.listOrgsCalled, "ListMyOrganizations should not be called for invalid orgID")
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	require.Zero(t, store.getMailboxCalls, "GetMailboxByIDAndOrg must not be called for invalid orgID")
+	require.False(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called for invalid orgID")
+}
+
+// TestRefreshAccessTokenNonMemberOrg verifies that a caller who is not a
+// member of the requested organization returns NotFound and causes no
+// mailbox or credential database calls.
+func TestRefreshAccessTokenNonMemberOrg(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	otherOrgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: otherOrgID.String()}, // caller is only a member of otherOrg
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	require.True(t, fakePerm.listOrgsCalled, "ListMyOrganizations should be called")
+	require.False(t, fakePerm.checkPermissionCalled, "CheckPermission must not be called for non-member org")
+	require.Zero(t, store.getMailboxCalls, "GetMailboxByIDAndOrg must not be called for non-member org")
+	require.False(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called for non-member org")
+	// ListMyOrganizations must be called before any mailbox access.
+	require.Equal(t, []string{"ListMyOrganizations"}, fakePerm.callOrder)
+}
+
+// TestRefreshAccessTokenMembershipFailure verifies that a Membership
+// dependency failure returns Internal and causes no mailbox or credential
+// database calls.
+func TestRefreshAccessTokenMembershipFailure(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed:     true,
+		listOrgsErr: status.Error(codes.Internal, "membership down"),
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	require.True(t, fakePerm.listOrgsCalled, "ListMyOrganizations should be called")
+	require.False(t, fakePerm.checkPermissionCalled, "CheckPermission must not be called when membership lookup fails")
+	require.Zero(t, store.getMailboxCalls, "GetMailboxByIDAndOrg must not be called when membership lookup fails")
+	require.False(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called when membership lookup fails")
+	// Only ListMyOrganizations should be called before failing closed.
+	require.Equal(t, []string{"ListMyOrganizations"}, fakePerm.callOrder)
+}
+
+// TestRefreshAccessTokenMemberWithoutPermission verifies that a member of
+// the organization who lacks email.mailbox.manage receives PermissionDenied
+// and causes no mailbox or credential database calls.
+func TestRefreshAccessTokenMemberWithoutPermission(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: false,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+	require.True(t, fakePerm.listOrgsCalled, "ListMyOrganizations should be called")
+	require.Equal(t, orgID, fakePerm.lastOrgID, "CheckPermission should be called with the requested orgID")
+	require.Equal(t, permission.EmailMailboxManage, fakePerm.lastCode, "CheckPermission should check email.mailbox.manage")
+	require.Zero(t, store.getMailboxCalls, "GetMailboxByIDAndOrg must not be called without permission")
+	require.False(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called without permission")
+	// Membership must be validated before permission check, and neither precedes DB access.
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder)
+}
+
+// TestRefreshAccessTokenNilProviderResult verifies that a provider returning
+// (nil, nil) does not panic and returns an Internal error without persisting
+// credentials.
+func TestRefreshAccessTokenNilProviderResult(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+	mailboxID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{
+		acquireResult: &oauth.TokenCredential{
+			RefreshToken: "old-refresh-token",
+			Expiry:       time.Now().Add(-time.Hour),
+		},
+	}
+	// Provider returns nil result with no error.
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	store.mailboxes[mailboxID] = Mailbox{
+		MailboxID:         mailboxID,
+		OrganizationID:    orgID,
+		Provider:          "gmail",
+		ProviderAccountID: "google-sub-123",
+	}
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	// Must not panic.
+	result, err := svc.RefreshAccessToken(ctx, orgID, mailboxID)
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Nil(t, result, "result must be nil on error")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx must not be called")
+	require.True(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx should be called (lease acquired before provider call)")
+	// Call order: membership -> permission -> mailbox -> lease
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder[:2])
+}
+
+// TestRefreshAccessTokenNilMailboxID verifies that a nil mailboxID returns
+// InvalidArgument before any mailbox or credential database access.
+func TestRefreshAccessTokenNilMailboxID(t *testing.T) {
+	userID := uuid.New()
+	ctx := auth.NewContextWithUserID(context.Background(), userID)
+	orgID := uuid.New()
+
+	fakePerm := &fakePermissionChecker{
+		allowed: true,
+		listOrgs: []*membershipv1.Organization{
+			{OrganizationId: orgID.String()},
+		},
+	}
+	fakeOAuth := &fakeOAuthStore{}
+	fakeToken := &fakeTokenStore{}
+	fakeProvider := &fakeOAuthProvider{}
+
+	store := newFakeMailboxStore()
+	svc := New(fakePerm, store, fakeOAuth, fakeToken, beginTxTrackingMock, "https://example.com/callback", "client-id", "client-secret", []string{"scope"}, []byte("key-32-bytes-long!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"), 30*time.Second, fakeProvider, slogTestLogger())
+
+	_, err := svc.RefreshAccessToken(ctx, orgID, uuid.Nil)
+	require.Error(t, err)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.True(t, fakePerm.listOrgsCalled, "ListMyOrganizations should be called")
+	require.True(t, fakePerm.checkPermissionCalled, "CheckPermission should be called")
+	require.Equal(t, []string{"ListMyOrganizations", "CheckPermission"}, fakePerm.callOrder)
+	require.Zero(t, store.getMailboxCalls, "GetMailboxByIDAndOrg must not be called for nil mailboxID")
+	require.False(t, fakeToken.acquireCalled, "AcquireRefreshLeaseTx must not be called for nil mailboxID")
+	require.False(t, fakeProvider.refreshCalled, "RefreshToken should not be called")
+	require.False(t, fakeToken.storeRefreshedCalled, "StoreRefreshedTokensTx should not be called")
+}
+
+// TestMapDBErrorDeadlineExceeded verifies that context.DeadlineExceeded is
+// mapped to gRPC codes.DeadlineExceeded.
+func TestMapDBErrorDeadlineExceeded(t *testing.T) {
+	err := mapDBError(context.DeadlineExceeded)
+	require.Error(t, err)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+}
+
+// TestMapDBErrorCanceled verifies that context.Canceled is mapped to
+// gRPC codes.Canceled.
+func TestMapDBErrorCanceled(t *testing.T) {
+	err := mapDBError(context.Canceled)
+	require.Error(t, err)
+	require.Equal(t, codes.Canceled, status.Code(err))
+}
+
+// TestMapDBErrorGeneric verifies that genuine database failures remain
+// codes.Internal.
+func TestMapDBErrorGeneric(t *testing.T) {
+	err := mapDBError(fmt.Errorf("connection refused"))
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err))
 }
