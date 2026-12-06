@@ -13,7 +13,7 @@ import (
 // slate. DATABASE_URL must be set explicitly by tests that need it.
 func resetEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"DATABASE_URL", "GRPC_PORT", "LOG_LEVEL"} {
+	for _, key := range []string{"DATABASE_URL", "GRPC_PORT", "LOG_LEVEL", "EMAIL_TOKEN_ENCRYPTION_KEY"} {
 		t.Setenv(key, "")
 	}
 }
@@ -23,17 +23,20 @@ func TestLoadValidConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
 	t.Setenv("GRPC_PORT", "50056")
 	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 	cfg, err := Load()
 	require.NoError(t, err)
 	assert.Equal(t, "postgres://email:email@localhost:5432/email?sslmode=disable", cfg.DatabaseURL)
 	assert.Equal(t, 50056, cfg.GRPCPort)
 	assert.Equal(t, slog.LevelDebug, cfg.LogLevel)
+	require.Len(t, cfg.EmailEncryptionKey, 32)
 }
 
 func TestLoadValidConfigDefaults(t *testing.T) {
 	resetEnv(t)
 	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 	cfg, err := Load()
 	require.NoError(t, err)
@@ -41,6 +44,7 @@ func TestLoadValidConfigDefaults(t *testing.T) {
 	// No default port is hardcoded (Q01 pending): GRPCPort is 0 when unset.
 	assert.Equal(t, 0, cfg.GRPCPort)
 	assert.Equal(t, slog.LevelInfo, cfg.LogLevel)
+	require.Len(t, cfg.EmailEncryptionKey, 32)
 }
 
 func TestLoadMissingDatabaseURL(t *testing.T) {
@@ -100,6 +104,9 @@ func TestLoadLogLevelVariants(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.env, func(t *testing.T) {
+			resetEnv(t)
+			t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+			t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 			t.Setenv("LOG_LEVEL", tc.env)
 			cfg, err := Load()
 			require.NoError(t, err)
@@ -112,6 +119,7 @@ func TestStringRedactsSecrets(t *testing.T) {
 	resetEnv(t)
 	t.Setenv("DATABASE_URL", "postgres://email:secret@host:5432/email?sslmode=disable")
 	t.Setenv("GRPC_PORT", "50056")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 	cfg, err := Load()
 	require.NoError(t, err)
@@ -127,6 +135,7 @@ func TestStringRedactsDatabaseURLWithPassword(t *testing.T) {
 	resetEnv(t)
 	t.Setenv("DATABASE_URL", "postgres://email:super-secret-password@db.example.com:5432/email?sslmode=disable")
 	t.Setenv("GRPC_PORT", "50056")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 	cfg, err := Load()
 	require.NoError(t, err)
@@ -145,4 +154,64 @@ func TestStringRedactsEmptyDatabaseURL(t *testing.T) {
 	_, err := Load()
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "DATABASE_URL is required"))
+}
+
+func TestLoadValidEncryptionKey(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+	// 32 zero bytes, standard Base64-encoded with padding.
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Len(t, cfg.EmailEncryptionKey, 32)
+}
+
+func TestLoadMissingEncryptionKey(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "EMAIL_TOKEN_ENCRYPTION_KEY is required"))
+}
+
+func TestLoadInvalidEncryptionKeyNotBase64(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "not-valid-base64!!!")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "EMAIL_TOKEN_ENCRYPTION_KEY must be standard Base64-encoded"))
+}
+
+func TestLoadInvalidEncryptionKeyWrongLength(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+	// 16 bytes only (not 32).
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAA==")
+
+	_, err := Load()
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "EMAIL_TOKEN_ENCRYPTION_KEY must decode to exactly 32 bytes"))
+}
+
+func TestStringRedactsEncryptionKey(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=disable")
+	t.Setenv("GRPC_PORT", "50056")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	s := cfg.String()
+	assert.Contains(t, s, "EmailEncryptionKey:<redacted>")
+	// The raw Base64 value must not appear in the string representation.
+	assert.NotContains(t, s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 }

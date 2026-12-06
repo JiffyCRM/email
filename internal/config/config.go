@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"os"
@@ -9,9 +10,7 @@ import (
 )
 
 // Config holds the Email service configuration loaded from environment
-// variables. It intentionally contains only the fields that can be safely
-// established without inventing unresolved values (see
-// kilo-notes/QUESTIONS_AND_BLOCKERS.md, Q01/Q03/Q04).
+// variables.
 //
 // DATABASE_URL is required. LOG_LEVEL is optional and defaults to info.
 // GRPC_PORT is optional; no default port is hardcoded because the approved
@@ -21,15 +20,15 @@ import (
 // MEMBERSHIP_ADDR is optional and defaults to localhost:50052, matching the
 // existing service convention (record, entity, user all default to
 // localhost:50052 for the membership gRPC endpoint).
-//
-// No OAuth, encryption, or database-name fields are included here: those
-// secret/database values are not yet confirmed and must not be invented
-// (Q03/Q04).
+// EMAIL_TOKEN_ENCRYPTION_KEY is required: it must be a standard Base64-encoded
+// value that decodes to exactly 32 bytes (AES-256 key). It is injected at
+// runtime via Infisical secrets-manager; it is never logged or exposed.
 type Config struct {
-	DatabaseURL    string
-	GRPCPort       int
-	MembershipAddr string
-	LogLevel       slog.Level
+	DatabaseURL        string
+	GRPCPort           int
+	MembershipAddr     string
+	LogLevel           slog.Level
+	EmailEncryptionKey []byte
 }
 
 // Load reads configuration from environment variables and returns a populated
@@ -59,11 +58,17 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	encKey, err := loadEmailEncryptionKey()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		DatabaseURL:    databaseURL,
-		GRPCPort:       grpcPort,
-		MembershipAddr: membershipAddr,
-		LogLevel:       level,
+		DatabaseURL:        databaseURL,
+		GRPCPort:           grpcPort,
+		MembershipAddr:     membershipAddr,
+		LogLevel:           level,
+		EmailEncryptionKey: encKey,
 	}, nil
 }
 
@@ -71,11 +76,29 @@ func Load() (Config, error) {
 // logging. Secret values are never exposed.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{DatabaseURL:<redacted>, GRPCPort:%d, MembershipAddr:%s, LogLevel:%s}",
+		"Config{DatabaseURL:<redacted>, GRPCPort:%d, MembershipAddr:%s, LogLevel:%s, EmailEncryptionKey:<redacted>}",
 		c.GRPCPort,
 		c.MembershipAddr,
 		c.LogLevel,
 	)
+}
+
+// loadEmailEncryptionKey reads EMAIL_TOKEN_ENCRYPTION_KEY from the environment,
+// standard Base64-decodes it, and requires exactly 32 decoded bytes. A missing,
+// empty, or invalid key causes Load() to fail so the service starts closed.
+func loadEmailEncryptionKey() ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv("EMAIL_TOKEN_ENCRYPTION_KEY"))
+	if raw == "" {
+		return nil, fmt.Errorf("EMAIL_TOKEN_ENCRYPTION_KEY is required")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("EMAIL_TOKEN_ENCRYPTION_KEY must be standard Base64-encoded: %w", err)
+	}
+	if len(decoded) != 32 {
+		return nil, fmt.Errorf("EMAIL_TOKEN_ENCRYPTION_KEY must decode to exactly 32 bytes, got %d", len(decoded))
+	}
+	return decoded, nil
 }
 
 // parseLogLevel converts an environment value to a slog.Level. An empty or

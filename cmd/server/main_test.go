@@ -7,7 +7,7 @@ import (
 
 func resetEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"DATABASE_URL", "GRPC_PORT", "LOG_LEVEL"} {
+	for _, key := range []string{"DATABASE_URL", "GRPC_PORT", "LOG_LEVEL", "EMAIL_TOKEN_ENCRYPTION_KEY"} {
 		t.Setenv(key, "")
 	}
 }
@@ -15,6 +15,7 @@ func resetEnv(t *testing.T) {
 func TestRunMissingGRPCPort(t *testing.T) {
 	resetEnv(t)
 	t.Setenv("DATABASE_URL", "postgres://email:email@localhost:5432/email?sslmode=delete")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 	err := run()
 	if err == nil {
@@ -28,6 +29,7 @@ func TestRunMissingGRPCPort(t *testing.T) {
 func TestRunMissingDatabaseURL(t *testing.T) {
 	resetEnv(t)
 	t.Setenv("GRPC_PORT", "50056")
+	t.Setenv("EMAIL_TOKEN_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 	err := run()
 	if err == nil {
