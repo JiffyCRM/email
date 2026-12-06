@@ -13,7 +13,7 @@ import (
 // slate. DATABASE_URL must be set explicitly by tests that need it.
 func resetEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"DATABASE_URL", "GRPC_PORT", "LOG_LEVEL", "EMAIL_TOKEN_ENCRYPTION_KEY", "GMAIL_OAUTH_CLIENT_ID", "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REDIRECT_URI", "EMAIL_HMAC_SECRET"} {
+	for _, key := range []string{"DATABASE_URL", "GRPC_PORT", "LOG_LEVEL", "EMAIL_TOKEN_ENCRYPTION_KEY", "GMAIL_OAUTH_CLIENT_ID", "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_OAUTH_REDIRECT_URI", "EMAIL_HMAC_SECRET", "UI_ASSERTION_PUBLIC_KEY"} {
 		t.Setenv(key, "")
 	}
 }
@@ -25,6 +25,7 @@ func setRequiredOAuthEnv(t *testing.T) {
 	t.Setenv("GMAIL_OAUTH_CLIENT_SECRET", "test-client-secret")
 	t.Setenv("GMAIL_OAUTH_REDIRECT_URI", "https://localhost:3000/api/auth/gmail/callback")
 	t.Setenv("EMAIL_HMAC_SECRET", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("UI_ASSERTION_PUBLIC_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 }
 
 func TestLoadValidConfig(t *testing.T) {

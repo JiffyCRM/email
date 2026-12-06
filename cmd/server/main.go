@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/JiffyCRM/email/internal/auth"
 	"github.com/JiffyCRM/email/internal/config"
 	"github.com/JiffyCRM/email/internal/logging"
 	"github.com/JiffyCRM/email/internal/provider"
@@ -54,8 +55,12 @@ func run() error {
 		return fmt.Errorf("register gmail provider: %w", err)
 	}
 
-	grpcServer, healthServer := server.NewGRPCServer(logger)
+	assertionVerifier, err := auth.NewAssertionVerifier(string(cfg.UIAssertionPublicKey), logger)
+	if err != nil {
+		return fmt.Errorf("create assertion verifier: %w", err)
+	}
 
+	grpcServer, healthServer := server.NewGRPCServer(logger, assertionVerifier)
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.GRPCPort))
 	if err != nil {
 		return fmt.Errorf("listen on gRPC port %d: %w", cfg.GRPCPort, err)

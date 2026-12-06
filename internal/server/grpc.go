@@ -21,16 +21,21 @@ import (
 //
 // The health status is NOT_SERVING until the caller sets it (typically after
 // the server starts listening successfully).
-func NewGRPCServer(logger *slog.Logger) (*grpc.Server, *health.Server) {
+func NewGRPCServer(logger *slog.Logger, assertionVerifier *auth.AssertionVerifier) (*grpc.Server, *health.Server) {
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 
+	interceptors := []grpc.UnaryServerInterceptor{
+		recoveryInterceptor(logger),
+		loggingInterceptor(logger),
+		auth.UnaryServerInterceptor(),
+	}
+	if assertionVerifier != nil {
+		interceptors = append(interceptors, auth.AssertionInterceptor(assertionVerifier))
+	}
+
 	grpcServer := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(
-			recoveryInterceptor(logger),
-			loggingInterceptor(logger),
-			auth.UnaryServerInterceptor(),
-		),
+		grpc.ChainUnaryInterceptor(interceptors...),
 	)
 
 	healthpb.RegisterHealthServer(grpcServer, healthServer)

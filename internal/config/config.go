@@ -46,6 +46,7 @@ type Config struct {
 	GmailOAuthClientSecret string
 	GmailOAuthRedirectURI  string
 	EmailHMACSecret        []byte
+	UIAssertionPublicKey   []byte
 }
 
 // Load reads configuration from environment variables and returns a populated
@@ -103,6 +104,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	uiAssertionKey, err := loadUIAssertionPublicKey()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		DatabaseURL:            databaseURL,
 		GRPCPort:               grpcPort,
@@ -113,6 +119,7 @@ func Load() (Config, error) {
 		GmailOAuthClientSecret: gmailClientSecret,
 		GmailOAuthRedirectURI:  redirectURI,
 		EmailHMACSecret:        hmacKey,
+		UIAssertionPublicKey:   uiAssertionKey,
 	}, nil
 }
 
@@ -120,7 +127,7 @@ func Load() (Config, error) {
 // logging. Secret values are never exposed.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{DatabaseURL:<redacted>, GRPCPort:%d, MembershipAddr:%s, LogLevel:%s, EmailEncryptionKey:<redacted>, GmailOAuthClientID:%s, GmailOAuthRedirectURI:%s, EmailHMACSecret:<redacted>}",
+		"Config{DatabaseURL:<redacted>, GRPCPort:%d, MembershipAddr:%s, LogLevel:%s, EmailEncryptionKey:<redacted>, GmailOAuthClientID:%s, GmailOAuthRedirectURI:%s, EmailHMACSecret:<redacted>, UIAssertionPublicKey:<redacted>}",
 		c.GRPCPort,
 		c.MembershipAddr,
 		c.LogLevel,
@@ -162,6 +169,25 @@ func loadEmailHMACKey() ([]byte, error) {
 	}
 	if len(decoded) < 32 {
 		return nil, fmt.Errorf("EMAIL_HMAC_SECRET must decode to at least 32 bytes, got %d", len(decoded))
+	}
+	return decoded, nil
+}
+
+// loadUIAssertionPublicKey reads UI_ASSERTION_PUBLIC_KEY from the environment,
+// standard Base64-decodes it, and requires exactly 32 decoded bytes (Ed25519
+// public key). A missing, empty, or invalid key causes Load() to fail so the
+// service starts closed.
+func loadUIAssertionPublicKey() ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv("UI_ASSERTION_PUBLIC_KEY"))
+	if raw == "" {
+		return nil, fmt.Errorf("UI_ASSERTION_PUBLIC_KEY is required")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, fmt.Errorf("UI_ASSERTION_PUBLIC_KEY must be standard Base64-encoded: %w", err)
+	}
+	if len(decoded) != 32 {
+		return nil, fmt.Errorf("UI_ASSERTION_PUBLIC_KEY must decode to exactly 32 bytes (Ed25519 public key), got %d", len(decoded))
 	}
 	return decoded, nil
 }
