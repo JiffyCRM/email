@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package email.v1;
+
+option go_package = "github.com/JiffyCRM/email/internal/service/emailv1;emailv1";
+
+import "google/protobuf/timestamp.proto";
+
+// EmailService exposes the public email mailbox authorization gRPC API.
+//
+// All RPCs are authenticated via the x-user-id gRPC metadata key and
+// organization-scoped by the email.* permission codes. OAuth access tokens,
+// refresh tokens, and raw authorization codes are never returned in responses
+// or included in error messages.
+service EmailService {
+  // Initiates a Gmail OAuth authorization flow.
+  //
+  // The caller must be authenticated (x-user-id) and hold
+  // email.mailbox.manage on the target organization. The redirect URI and
+  // state are generated server-side; the caller supplies only the
+  // organization and a nonce hash.
+  rpc CreateAuthRequest(CreateAuthRequestRequest) returns (CreateAuthRequestResponse);
+
+  // Completes the OAuth callback after Google redirects the user back.
+  //
+  // The caller must be authenticated. Organization context and the redirect
+  // URI are derived from the persisted OAuth state record, never from caller
+  // input. Provider denial (access_denied) and generic error outcomes are
+  // returned as successful responses with empty identity fields; they are not
+  // gRPC errors. Only protocol violations produce errors.
+  rpc CompleteAuth(CompleteAuthRequest) returns (CompleteAuthResponse);
+}
+
+// Classification of the OAuth callback outcome. Closed set of three values.
+enum OutcomeType {
+  OUTCOME_TYPE_UNSPECIFIED = 0;
+  OUTCOME_TYPE_SUCCESS = 1;
+  OUTCOME_TYPE_ACCESS_DENIED = 2;
+  OUTCOME_TYPE_ERROR = 3;
+}
+
+message CreateAuthRequestRequest {
+  // UUID of the organization connecting the mailbox. Validated as a real,
+  // non-nil UUID and checked for email.mailbox.manage permission.
+  string organization_id = 1;
+
+  // SHA-256 of the decoded nonce bytes from the per-flow cookie. Exactly 32
+  // bytes. Never the raw nonce.
+  bytes nonce_hash = 2;
+}
+
+message CreateAuthRequestResponse {
+  // Google authorization URL with the state parameter appended.
+  string auth_url = 1;
+
+  // SHA-256(raw_state), exactly 32 bytes. Used to validate the callback.
+  bytes state_hash = 2;
+
+  // Canonical unpadded Base64URL flow identifier. Public correlation id only,
+  // not authorization proof.
+  string flow_id = 3;
+
+  // State expiry timestamp.
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message CompleteAuthRequest {
+  // raw_state = flow_id + "." + base64url(entropy). Opaque value returned by
+  // CreateAuthRequest; passed through unchanged and re-hashed server-side.
+  bytes state = 1;
+
+  // SHA-256 of the decoded nonce bytes. Exactly 32 bytes.
+  bytes nonce_hash = 2;
+
+  // Authorization code. Required for success; must be empty for
+  // access_denied/error outcomes.
+  optional string code = 3;
+
+  // Callback outcome classification.
+  OutcomeType outcome_type = 4;
+}
+
+message CompleteAuthResponse {
+  // UUID of the connected mailbox. Empty for non-success outcomes.
+  optional string mailbox_id = 1;
+
+  // Email provider, always "gmail" for every outcome.
+  string provider = 2;
+
+  // Provider opaque account identifier (Google sub claim). Empty for
+  // non-success outcomes.
+  optional string provider_account_id = 3;
+
+  // HMAC-SHA256 digest of the mailbox email address, exactly 32 bytes. Never
+  // plaintext. Empty for non-success outcomes.
+  optional bytes email_address_hash = 4;
+
+  // Connection timestamp. Populated by the service for every outcome,
+  // including denial/error outcomes.
+  google.protobuf.Timestamp connected_at = 5;
+}

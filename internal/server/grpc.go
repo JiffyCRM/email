@@ -13,15 +13,17 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/JiffyCRM/email/internal/auth"
+	"github.com/JiffyCRM/email/internal/service"
+	emailv1 "github.com/JiffyCRM/email/internal/service/emailv1"
 )
 
 // NewGRPCServer creates a gRPC server with the standard JiffyCRM interceptors
 // (recovery, logging, and authentication) and registers the gRPC health
-// service. No Email business RPCs are registered here; those are added in E54.
+// service and the EmailService business RPCs (E54).
 //
 // The health status is NOT_SERVING until the caller sets it (typically after
 // the server starts listening successfully).
-func NewGRPCServer(logger *slog.Logger, assertionVerifier *auth.AssertionVerifier) (*grpc.Server, *health.Server) {
+func NewGRPCServer(logger *slog.Logger, assertionVerifier *auth.AssertionVerifier, svc *service.Service) (*grpc.Server, *health.Server) {
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 
@@ -39,6 +41,7 @@ func NewGRPCServer(logger *slog.Logger, assertionVerifier *auth.AssertionVerifie
 	)
 
 	healthpb.RegisterHealthServer(grpcServer, healthServer)
+	emailv1.RegisterEmailServiceServer(grpcServer, NewEmailServiceServer(svc, logger))
 	reflection.Register(grpcServer)
 
 	return grpcServer, healthServer

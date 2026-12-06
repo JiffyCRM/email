@@ -10,7 +10,7 @@ import (
 
 func TestNewGRPCServerNonNil(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(nil, nil))
-	grpcServer, healthServer := NewGRPCServer(logger, nil)
+	grpcServer, healthServer := NewGRPCServer(logger, nil, nil)
 	if grpcServer == nil {
 		t.Fatal("expected non-nil gRPC server")
 	}
@@ -21,7 +21,7 @@ func TestNewGRPCServerNonNil(t *testing.T) {
 
 func TestNewGRPCServerHealthStartsNotServing(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(nil, nil))
-	_, healthServer := NewGRPCServer(logger, nil)
+	_, healthServer := NewGRPCServer(logger, nil, nil)
 
 	resp, err := healthServer.Check(context.Background(), &healthpb.HealthCheckRequest{})
 	if err != nil {
@@ -34,7 +34,7 @@ func TestNewGRPCServerHealthStartsNotServing(t *testing.T) {
 
 func TestSetServingStatus(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(nil, nil))
-	_, healthServer := NewGRPCServer(logger, nil)
+	_, healthServer := NewGRPCServer(logger, nil, nil)
 
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	resp, err := healthServer.Check(context.Background(), &healthpb.HealthCheckRequest{})

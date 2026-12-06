@@ -45,6 +45,7 @@ type Config struct {
 	GmailOAuthClientID     string
 	GmailOAuthClientSecret string
 	GmailOAuthRedirectURI  string
+	GmailOAuthScopes       []string
 	EmailHMACSecret        []byte
 	UIAssertionPublicKey   []byte
 }
@@ -99,6 +100,12 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("GMAIL_OAUTH_REDIRECT_URI must be a valid absolute URI: %w", err)
 	}
 
+	scopesRaw := strings.TrimSpace(os.Getenv("GMAIL_OAUTH_SCOPES"))
+	var scopes []string
+	if scopesRaw != "" {
+		scopes = strings.Fields(scopesRaw)
+	}
+
 	hmacKey, err := loadEmailHMACKey()
 	if err != nil {
 		return Config{}, err
@@ -118,6 +125,7 @@ func Load() (Config, error) {
 		GmailOAuthClientID:     gmailClientID,
 		GmailOAuthClientSecret: gmailClientSecret,
 		GmailOAuthRedirectURI:  redirectURI,
+		GmailOAuthScopes:       scopes,
 		EmailHMACSecret:        hmacKey,
 		UIAssertionPublicKey:   uiAssertionKey,
 	}, nil

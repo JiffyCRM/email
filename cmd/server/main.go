@@ -12,9 +12,13 @@ import (
 
 	"github.com/JiffyCRM/email/internal/auth"
 	"github.com/JiffyCRM/email/internal/config"
+	"github.com/JiffyCRM/email/internal/db"
 	"github.com/JiffyCRM/email/internal/logging"
+	"github.com/JiffyCRM/email/internal/oauth"
+	"github.com/JiffyCRM/email/internal/permission"
 	"github.com/JiffyCRM/email/internal/provider"
 	"github.com/JiffyCRM/email/internal/server"
+	"github.com/JiffyCRM/email/internal/service"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
@@ -60,7 +64,47 @@ func run() error {
 		return fmt.Errorf("create assertion verifier: %w", err)
 	}
 
-	grpcServer, healthServer := server.NewGRPCServer(logger, assertionVerifier)
+	// Open database pool (E06/E07).
+	pool, err := db.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close(pool)
+
+	// Membership permission client (E09).
+	permClient, err := permission.New(cfg.MembershipAddr)
+	if err != nil {
+		return fmt.Errorf("create membership client: %w", err)
+	}
+	defer permClient.Close()
+
+	// OAuth state store (E25).
+	oauthStore := oauth.NewOAuthStore(pool)
+
+	// Encrypted token store (E26).
+	tokenStore := oauth.NewTokenStore(cfg.EmailEncryptionKey)
+
+	// Mailbox store (E23).
+	mailboxStore := service.NewPGXMailboxStore(pool)
+
+	// Email business service (E25/E26/E27).
+	svc := service.New(
+		permClient,
+		mailboxStore,
+		oauthStore,
+		tokenStore,
+		pool.BeginTx,
+		cfg.GmailOAuthRedirectURI,
+		cfg.GmailOAuthClientID,
+		cfg.GmailOAuthClientSecret,
+		cfg.GmailOAuthScopes,
+		cfg.EmailHMACSecret,
+		30*time.Second,
+		gmailProvider,
+		logger,
+	)
+
+	grpcServer, healthServer := server.NewGRPCServer(logger, assertionVerifier, svc)
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.GRPCPort))
 	if err != nil {
 		return fmt.Errorf("listen on gRPC port %d: %w", cfg.GRPCPort, err)

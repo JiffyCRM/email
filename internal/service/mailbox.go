@@ -59,6 +59,12 @@ func newPGXMailboxStore(pool *pgxpool.Pool) *pgxMailboxStore {
 	return &pgxMailboxStore{pool: pool}
 }
 
+// NewPGXMailboxStore creates a pgxMailboxStore backed by the given connection
+// pool. Exported for dependency injection in cmd/server/main.go (E54).
+func NewPGXMailboxStore(pool *pgxpool.Pool) MailboxStore {
+	return newPGXMailboxStore(pool)
+}
+
 const listMailboxesQuery = `
 	SELECT mailbox_id, organization_id, provider, provider_account_id,
 		email_address_hash, status, created_at, updated_at
